@@ -1,0 +1,8 @@
+step,operation,before_rows,after_rows,details,removed_rows
+1,timestamp_standardization,340249,340249,UTC converted: 102224,0
+2,city_standardization,340249,340249,Raw variants: 13; clean cities: 4,0
+3,deduplicate_order_id,340249,336547,Removed non-refund: 3579; refund: 123; full-row duplicates in raw: 1133,3702
+4,remove_test_orders,336547,335647,Removed test rows: 900,900
+5,separate_refunds,335647,325642,Refund rows saved: 10005; matched to delivered: 10005,10005
+6,filter_delivered,325642,316981,Cancelled excluded: 8661,8661
+7,join_refunds_and_compute_metrics,316981,316981,Refunds aggregated by parent ID before left join,0

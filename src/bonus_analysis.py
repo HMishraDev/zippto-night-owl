@@ -101,6 +101,7 @@ def main():
     history, projection = forecast(orders, costs, riders, stores)
     OUT.mkdir(parents=True, exist_ok=True)
     did.to_csv(OUT / "bonus_halo_did.csv", index=False)
+    history.to_csv(OUT / "night_economics_weekly.csv", index_label="week")
     projection.to_csv(OUT / "bonus_forecast_4w.csv", index=False)
     fmt = lambda x: f"{x:,.4f}"
     print("=== Daytime halo DiD ===")

@@ -14,7 +14,7 @@ CITIES = ["Bengaluru", "Mumbai", "Gurugram", "Hyderabad"]
 BANDS = ["00", "01", "02", "03", "04-05", "06-21", "22-23"]
 FILES = ["data_quality_audit", "unit_economics_summary", "unit_economics_city_hour",
          "answers_12", "experiment_summary", "experiment_weekly_novelty",
-         "bonus_halo_did", "bonus_forecast_4w"]
+         "bonus_halo_did", "bonus_forecast_4w", "dashboard_cube"]
 QUESTIONS = [
     "Delivered orders after cleaning", "Net GMV by city and rank", "Night share of orders",
     "Average order value by period", "On-time rate by period", "Contribution per order",
@@ -27,9 +27,12 @@ CONFIG = {"displayModeBar": False}
 
 @st.cache_data
 def load_data():
-    return {name: pd.read_csv(DATA / f"{name}.csv",
-                              dtype={"hour_band": str} if name == "unit_economics_city_hour" else None)
-            for name in FILES}
+    frames = {name: pd.read_csv(DATA / f"{name}.csv",
+                               dtype={"hour_band": str} if name in
+                               ["unit_economics_city_hour", "dashboard_cube"] else None)
+              for name in FILES}
+    frames["rollup"] = pd.read_csv(DATA / "dashboard_customer_rollup.csv.gz", dtype={"hour_band": str})
+    return frames
 
 
 try:
@@ -79,6 +82,88 @@ def simulate(frame, fee, fixed):
     return margin, margin / n if n else np.nan, store_nights
 
 
+def choices(label, options):
+    selected = st.sidebar.multiselect(label, ["All"] + options, default=["All"])
+    return [v for v in selected if v != "All"] or options
+
+
+st.sidebar.divider()
+st.sidebar.subheader("Explorer filters")
+scope = st.sidebar.radio("Scope", ["Since Launch (W9–W16)", "All 16 Weeks (W1–W16)"])
+week_options = list(range(9, 17)) if scope.startswith("Since") else list(range(1, 17))
+explore_cities = choices("City", ["Bengaluru", "Gurugram", "Hyderabad", "Mumbai"])
+explore_bands = choices("Hour Band", BANDS)
+explore_weeks = st.sidebar.multiselect("Week", week_options, default=[], placeholder="All weeks")
+explore_groups = choices("Experiment Group", ["control", "free_delivery", "Unassigned"]
+                        if (data["dashboard_cube"].experiment_group == "Unassigned").any()
+                        else ["control", "free_delivery"])
+explore_weeks = explore_weeks or week_options
+st.sidebar.caption("Explorer filters apply to Tab 2. The city selector above controls M2.")
+
+
+def slice_explorer(frame):
+    scope_mask = frame.period_scope.eq("Since Launch (W9-W16)") if scope.startswith("Since") else True
+    return frame.loc[scope_mask & frame.city.isin(explore_cities) & frame.hour_band.isin(explore_bands)
+                     & frame.week_num.isin(explore_weeks) & frame.experiment_group.isin(explore_groups)]
+
+
+ADDITIVE = ["orders", "gmv", "discount", "refunds", "delivery_fee", "net_revenue",
+            "rider_cost", "packaging_cost", "night_store_cost", "on_time_orders"]
+
+
+def explorer():
+    st.header("Filtered Explorer & Drill-Down")
+    st.caption("All metrics reflect the active sidebar filters. Margin includes allocated night fixed costs.")
+    cube = slice_explorer(data["dashboard_cube"])
+    customers = slice_explorer(data["rollup"])
+    if cube.empty:
+        st.info("No orders match this filter combination. Select a different slice.")
+        return
+    n = cube.orders.sum()
+    per_user = customers.groupby("customer_id").orders.sum()
+    variable = cube.net_revenue.sum() - cube.rider_cost.sum() - cube.packaging_cost.sum()
+    margin = variable - cube.night_store_cost.sum()
+    cards = st.columns(7)
+    values = [f"{n:,.0f}", rupees(cube.gmv.sum(), 0), rupees(cube.gmv.sum() / n),
+              rupees(margin / n, signed=True), f"{100 * (per_user >= 2).mean():.2f}%",
+              f"{100 * cube.on_time_orders.sum() / n:.2f}%", f"{100 * cube.refunds.sum() / cube.gmv.sum():.2f}%"]
+    for card, label, value in zip(cards, ["Orders", "GMV", "AOV", "Margin / Order", "Repeat Rate",
+                                         "On-Time", "Refund Rate"], values):
+        card.metric(label, value)
+    st.caption(f"Variable Margin / Order: {rupees(variable / n, signed=True)}")
+    if len(explore_bands) < len(BANDS) or len(explore_groups) < len(set(data["dashboard_cube"].experiment_group)):
+        st.info("Night fixed store cost (INR 2,300/store-night) is shared across hours and arms, "
+                "allocated in proportion to night orders within each store-night, as in M2.")
+    st.subheader("Drill-down")
+    dimensions = {"City": ["city"], "Hour Band": ["hour_band"], "Week": ["week_num"],
+                  "Experiment Group": ["experiment_group"], "City × Hour Band": ["city", "hour_band"],
+                  "Week × Experiment Group": ["week_num", "experiment_group"]}
+    left, right = st.columns(2)
+    level = left.selectbox("Group by", list(dimensions))
+    metric = right.selectbox("Chart metric", ["Orders", "GMV", "AOV", "Margin/Order", "On-Time %", "Repeat Rate %"])
+    keys = dimensions[level]
+    table = cube.groupby(keys, as_index=False)[ADDITIVE].sum()
+    repeats = customers.groupby(keys + ["customer_id"], as_index=False).orders.sum()
+    repeats["repeat"] = repeats.orders >= 2
+    repeat_pct = repeats.groupby(keys, as_index=False)["repeat"].mean()
+    table = table.merge(repeat_pct, on=keys, how="left")
+    table["Repeat Rate %"] = 100 * table.pop("repeat")
+    table["Orders"] = table.orders
+    table["GMV"] = table.gmv
+    table["AOV"] = table.gmv / table.orders
+    table["Margin/Order"] = (table.net_revenue - table.rider_cost - table.packaging_cost - table.night_store_cost) / table.orders
+    table["On-Time %"] = 100 * table.on_time_orders / table.orders
+    table["Refund Rate %"] = 100 * table.refunds / table.gmv
+    table = table.sort_values(keys)
+    labels = table[keys].astype(str).agg(" · ".join, axis=1)
+    fig = go.Figure(go.Bar(x=labels, y=table[metric], marker_color=TEAL,
+                           hovertemplate="%{x}<br>%{y:,.2f}<extra></extra>"))
+    fig.update_yaxes(title=metric, separatethousands=True)
+    st.plotly_chart(style(fig), width="stretch", config=CONFIG)
+    st.dataframe(table, width="stretch", hide_index=True)
+    st.download_button("Download Filtered CSV", table.to_csv(index=False), "filtered_explorer.csv", "text/csv")
+
+
 st.sidebar.title("Night Owl")
 st.sidebar.caption("Executive decision dashboard · M1–M4")
 st.sidebar.error("RECOMMENDATION: KILL FREE DELIVERY + PAUSE NIGHT OPS IN HYDERABAD & GURUGRAM")
@@ -95,11 +180,12 @@ st.sidebar.caption("Scenario charges the selected fee on every night order. Orde
 
 st.title("Zippto Night Owl")
 st.caption("Executive decision dashboard  |  IST  |  Launch: 28 September 2026  |  Eight post-launch weeks")
-tabs = st.tabs(["Executive Summary", "Unit Economics (M2)", "Experiment & Novelty (M4)",
+tabs = st.tabs(["Executive Summary", "Filtered Explorer & Drill-Down (M5)", "Unit Economics (M2)", "Experiment & Novelty (M4)",
                 "Halo & 4-Week Forecast", "12 Questions & Data Audit"])
 
 with tabs[0]:
     st.header("Executive Summary")
+    st.caption("Canonical unfiltered KPIs. Interactive analysis is in the Explorer tab. City selection updates M2.")
     k = st.columns(5)
     k[0].metric("Delivered orders", f"{answer(1, 'delivered_orders'):,.0f}")
     k[1].metric("Night order share", f"{answer(3, 'night_share_pct'):.2f}%")
@@ -128,6 +214,9 @@ with tabs[0]:
     st.plotly_chart(style(fig, money=True), width='stretch', config=CONFIG)
 
 with tabs[1]:
+    explorer()
+
+with tabs[2]:
     st.header("Unit Economics")
     st.caption(f"City filter · {city} | Since launch | INR")
     agg = aggregate(filtered)
@@ -174,7 +263,7 @@ with tabs[1]:
     fig.update_yaxes(title="Night margin / order")
     st.plotly_chart(style(fig, money=True), width='stretch', config=CONFIG)
 
-with tabs[2]:
+with tabs[3]:
     st.header("Experiment & Novelty")
     st.subheader("Randomization and pre-launch balance")
     balance = experiment.loc[["sample_ratio", "pre_launch_orders_per_user", "pre_launch_aov"],
@@ -204,7 +293,7 @@ with tabs[2]:
     st.plotly_chart(style(fig), width='stretch', config=CONFIG)
     st.caption("Bands scale the difference CI by the observed control mean. Weekly tests are unadjusted.")
 
-with tabs[3]:
+with tabs[4]:
     st.header("Halo & 4-Week Forecast")
     st.subheader("Daytime halo")
     st.info("No statistically significant daytime halo detected. Post-launch adoption defines the groups, limiting causal interpretation.")
@@ -232,7 +321,7 @@ with tabs[3]:
     st.plotly_chart(style(fig, money=True), width='stretch', config=CONFIG)
     st.caption("Both scenarios assume zero incremental demand lift and Week 16 unit economics. Fixed cost is ₹257,600/week.")
 
-with tabs[4]:
+with tabs[5]:
     st.header("12 Questions & Data Audit")
     table = answers.copy()
     table.insert(1, "question_text", table.question.map(dict(enumerate(QUESTIONS, start=1))))

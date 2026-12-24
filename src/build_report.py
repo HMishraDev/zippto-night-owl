@@ -6,6 +6,10 @@ Scenario math holds order volume and variable costs fixed, replaces delivery
 fees with INR 25 per retained order, and removes all fixed costs of paused cities.
 """
 from pathlib import Path
+from io import BytesIO
+import textwrap
+import re
+import html
 
 import matplotlib
 matplotlib.use("Agg")
@@ -18,6 +22,11 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.utils import simpleSplit
 from reportlab.pdfgen import canvas
 from pypdf import PdfReader
+from reportlab.lib.styles import ParagraphStyle
+from reportlab.platypus import Paragraph
+from reportlab.platypus import XPreformatted
+from xml.sax.saxutils import escape
+from decimal import Decimal
 
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data" / "processed"
@@ -35,11 +44,24 @@ def money(x, digits=2):
     return f"INR {x:,.{digits}f}"
 
 
+def display_answer(metric, value):
+    if metric in {"delivered_orders", "duplicate_rows_removed", "utc_raw_rows", "rank"}:
+        return f"{value:,.0f}"
+    if metric.endswith("_pct"):
+        return f"{value:,.2f}%"
+    if metric in {"net_gmv", "average_gmv", "margin_per_order", "night_margin_per_order"}:
+        return money(value)
+    return f"{value:,.4f}"
+
+
 def load():
     names = ["data_quality_audit", "unit_economics_summary", "unit_economics_city_hour",
              "answers_12", "experiment_summary", "experiment_weekly_novelty",
              "bonus_halo_did", "bonus_forecast_4w", "night_economics_weekly"]
-    return {name: pd.read_csv(DATA / f"{name}.csv") for name in names}
+    data = {name: pd.read_csv(DATA / f"{name}.csv") for name in names}
+    data["dashboard_cube"] = pd.read_csv(DATA / "dashboard_cube.csv", dtype={"hour_band": str})
+    data["answer_text"] = pd.read_csv(DATA / "answers_12.csv", dtype={"value": str})
+    return data
 
 
 def action_matrix(city):
@@ -60,7 +82,8 @@ def figures(d, matrix, city):
                          "axes.labelcolor": NAVY, "text.color": NAVY, "xtick.color": GRAY,
                          "ytick.color": GRAY, "figure.facecolor": "white", "axes.facecolor": "white"})
     def save(fig, name):
-        fig.savefig(FIG / name, dpi=300, bbox_inches="tight", facecolor="white")
+        padding = 0.18 if name in {"fig1_city_night_margin.png", "fig3_novelty_decay.png"} else 0.1
+        fig.savefig(FIG / name, dpi=300, bbox_inches="tight", pad_inches=padding, facecolor="white")
         plt.close(fig)
 
     fig, ax = plt.subplots(figsize=(7.4, 3.5))
@@ -72,8 +95,8 @@ def figures(d, matrix, city):
                 ha="right" if v < 0 else "left", va="center", fontweight="bold")
     ax.set_xlim(min(vals) * 1.25, max(6, max(vals) * 1.25))
     ax.set_xlabel("Night contribution margin / order (INR)")
-    ax.set_title("Night margin by city | eight weeks", loc="left", fontweight="bold")
-    fig.tight_layout()
+    ax.set_title("Night margin by city | eight weeks", loc="left", fontweight="bold", pad=10)
+    fig.tight_layout(pad=1.6)
     save(fig, "fig1_city_night_margin.png")
 
     summary = d["unit_economics_summary"].set_index("period")
@@ -86,7 +109,8 @@ def figures(d, matrix, city):
         for i, v in enumerate(amounts):
             bottom = min(running, running + v) if i else 0
             ax.bar(i, abs(v), bottom=bottom, color=BLUE if i == 0 else ORANGE, width=.62)
-            ax.annotate(f"{v:+.2f}" if i else f"{v:.2f}", (i, max(running, running + v)),
+            label = "0.00" if abs(v) < .005 else f"{v:+.2f}" if i else f"{v:.2f}"
+            ax.annotate(label, (i, max(running, running + v)),
                         xytext=(0, 4), textcoords="offset points", ha="center", fontsize=9)
             running += v
         ax.bar(4, running, color=TEAL if running >= 0 else ORANGE, width=.62)
@@ -115,7 +139,7 @@ def figures(d, matrix, city):
     ax.set_xlabel("Post-launch week")
     ax.set_ylabel("Night orders / user lift (%)")
     ax.set_ylim(min(-12, (w.ci_low * scale).min() - 3), (w.ci_high * scale).max() + 12)
-    ax.set_title("Free delivery lift fades", loc="left", fontweight="bold")
+    ax.set_title("Free delivery lift fades", loc="left", fontweight="bold", pad=10)
     fig.tight_layout()
     save(fig, "fig3_novelty_decay.png")
 
@@ -147,7 +171,7 @@ def figures(d, matrix, city):
 class Page:
     """Top-origin PDF layout in points."""
     def __init__(self, path, title):
-        self.c = canvas.Canvas(str(path), pagesize=A4)
+        self.c = canvas.Canvas(path if isinstance(path, BytesIO) else str(path), pagesize=A4)
         self.c.setTitle(title)
         self.c.setAuthor("Zippto Analytics")
 
@@ -164,7 +188,7 @@ class Page:
             top += leading
         return top
 
-    def header(self, kicker, title, page, total=8):
+    def header(self, kicker, title, page, total=10):
         self.c.setFillColor(colors.HexColor(TEAL))
         self.c.rect(0, H - 7, W, 7, fill=1, stroke=0)
         self.text(M, 34, "ZIPPTO  /  ANALYTICS", 9, True, TEAL)
@@ -174,7 +198,7 @@ class Page:
         self.c.line(M, H - 105, W - M, H - 105)
         self.c.line(M, 40, W - M, 40)
         self.text(M, H - 25, "Night Owl  /  Decision brief  /  Source: processed CSVs", 8, color=GRAY)
-        self.text(W - M - 32, H - 25, f"{page} / {total}", 8, color=GRAY)
+        self.text(W - M - 65, H - 25, f"Page {page} of {total}", 8, color=GRAY)
 
     def heading(self, top, label):
         self.text(M, top, label, 13, True, TEAL)
@@ -210,6 +234,25 @@ class Page:
                          width, actual_h, preserveAspectRatio=True, mask="auto")
         return top + actual_h + 12
 
+    def wrapped_table(self, top, headers, rows, widths, size=8):
+        style = ParagraphStyle("cell", fontName="Helvetica", fontSize=size, leading=size + 2,
+                               textColor=colors.HexColor(NAVY), splitLongWords=True)
+        for i, row in enumerate([headers, *rows]):
+            cells = [Paragraph(escape(str(v)), style) for v in row]
+            heights = [cell.wrap(width - 12, H)[1] for cell, width in zip(cells, widths)]
+            height = max(heights) + 9
+            if top + height > H - 48:
+                raise ValueError("Wrapped table exceeds page")
+            self.c.setFillColor(colors.HexColor("#DCE8EF" if i == 0 else
+                                               "#F0F4F7" if i % 2 else "#FFFFFF"))
+            self.c.rect(M, H - top - height, sum(widths), height, fill=1, stroke=0)
+            x = M
+            for cell, width, h in zip(cells, widths, heights):
+                cell.drawOn(self.c, x + 6, H - top - 4 - h)
+                x += width
+            top += height
+        return top
+
     def next(self):
         self.c.showPage()
 
@@ -218,17 +261,22 @@ class Page:
 
 
 def matrix_table(p, top, matrix):
-    rows = [(r.action, money(r.margin), money(r.change)) for r in matrix.itertuples()]
-    return p.table(top, ["Action", "8-week margin", "Change vs baseline"], rows, [155, 170, 185])
+    m = matrix.set_index("action")
+    def cell(action):
+        return f"{money(m.loc[action, 'margin'])} | change {money(m.loc[action, 'change'])}"
+    return p.wrapped_table(top, ["Night operations", "Current fee mix", "INR 25 on all orders"],
+                           [["All cities", cell("Baseline"), cell("Fee only")],
+                            ["Pause HYD + GUR", cell("Pause HYD + GUR"), cell("Both actions")]],
+                           [115, 197, 198], size=8.5)
 
 
-def memo(d, matrix, city):
+def evidence(d, city):
     s = d["unit_economics_summary"].set_index("period")
     e = d["experiment_summary"].set_index("metric")
     w = d["experiment_weekly_novelty"].sort_values("post_launch_week")
     h = d["bonus_halo_did"].set_index("metric")
     cm = lambda c: city.loc[c, "contribution_margin"] / city.loc[c, "orders"]
-    lines = [
+    return [
         f"Fixed costs drag night margin to {money(s.loc['Night','margin_per_order'])}/order versus day "
         f"{money(s.loc['Day','margin_per_order'])}. HYD {money(cm('Hyderabad'))}, GUR {money(cm('Gurugram'))}, "
         f"BLR {money(cm('Bengaluru'))}, MUM {money(cm('Mumbai'))} per order.",
@@ -239,41 +287,82 @@ def memo(d, matrix, city):
         f"Daytime halo lacks statistical support. Orders/user DiD {h.loc['day_orders_per_user','did']:.4f} "
         f"(p={h.loc['day_orders_per_user','p_value']:.4f}); GMV/user "
         f"{money(h.loc['day_gmv_per_user','did'])} (p={h.loc['day_gmv_per_user','p_value']:.4f}). "
-        "The four-week status quo forecast remains negative.",
+        "The four-week forecast retains all four cities; both fee scenarios remain negative without pauses.",
     ]
+
+def memo(d, matrix, city):
+    lines = evidence(d, city)
     md = ["# CFO Decision Memo", "", "TO: CFO & Leadership, Zippto  ",
-          "FROM: Analytics (Himanshu Mishra)  ", "DATE: December 22, 2026  ",
+          "FROM: Analytics (Himanshu Mishra)  ", "DATE: December 24, 2026  ",
           "SUBJECT: Night Owl Audit — Kill Free Delivery & Pause Hyderabad/Gurugram Night Ops", "",
           "## Decision", "Charge INR 25 on all night orders. Pause night operations in Hyderabad and Gurugram.",
-          "", "| Action | 8-week margin | Change vs baseline |", "|---|---:|---:|"]
-    md += [f"| {r.action} | {money(r.margin)} | {money(r.change)} |" for r in matrix.itertuples()]
-    md += ["", "Static scenario holds demand and variable costs fixed; paused-city store costs are fully avoidable.",
-           "", "## Evidence", *[f"- {line}" for line in lines], "", "## 30/60-day plan",
+          "", "## Eight-week action impact", "",
+          "| Night operations | Current fee mix | INR 25 on all orders |", "|---|---|---|"]
+    m = matrix.set_index("action")
+    def cell(action):
+        return f"{money(m.loc[action, 'margin'])}; change {money(m.loc[action, 'change'])}"
+    md += [f"| All cities | {cell('Baseline')} | {cell('Fee only')} |",
+           f"| Pause HYD + GUR | {cell('Pause HYD + GUR')} | {cell('Both actions')} |"]
+    md += ["", "## Evidence", *[f"- {line}" for line in lines], "", "## Risks & Limitations",
+           *[f"- {line}" for line in risks()], "", "## 30/60-day plan",
            "- 30 days: end the subsidy and pause Hyderabad/Gurugram nights. Track refunds and on-time delivery weekly.",
-           "- 60 days: review demand and margin in Bengaluru/Mumbai; test a minimum order value or a shorter 00:00–02:00 window.",
-           "", f"[Live dashboard]({DASH}) | [GitHub]({REPO})"]
+           "- 60 days: review Bengaluru/Mumbai demand and margin; test a minimum order value or shorter 00:00–02:00 window.",
+           "", f"[Live dashboard]({DASH}) | [GitHub]({REPO})",
+           "", dashboard_description()]
     (REPORT / "cfo_memo.md").write_text("\n".join(md) + "\n", encoding="utf-8")
     p = Page(REPORT / "cfo_memo.pdf", "CFO Decision Memo")
-    p.header("Decision memo", "Night Owl | CFO decision", 1, 1)
-    p.text(M, 130, "TO: CFO & Leadership, Zippto    |    FROM: Analytics (Himanshu Mishra)", 10, True)
-    p.text(M, 148, "DATE: December 22, 2026", 10)
-    p.paragraph(171, "SUBJECT: Night Owl Audit - Kill Free Delivery & Pause Hyderabad/Gurugram Night Ops", 10)
-    p.heading(207, "Decision")
-    p.paragraph(230, "Charge INR 25 on all night orders. Pause night operations in Hyderabad and Gurugram.", 12, color=NAVY)
-    matrix_table(p, 264, matrix)
-    p.paragraph(390, "Eight-week static scenario. Demand and variable costs stay fixed. Paused-city fixed costs are fully avoidable.", 9)
-    p.heading(430, "Evidence")
-    top = 454
-    for line in lines:
-        top = p.paragraph(top, "- " + line, 10, leading=15) + 10
-    p.heading(620, "30 / 60-day plan")
-    p.paragraph(646, "30 days: end the subsidy and pause Hyderabad/Gurugram nights. Monitor refunds and on-time delivery weekly.", 10)
-    p.paragraph(687, "60 days: review Bengaluru/Mumbai demand and margin. Test a minimum order value or a shorter 00:00-02:00 window.", 10)
-    p.text(M, 751, "Live dashboard", 10, True, BLUE)
-    p.c.linkURL(DASH, (M, H - 755, M + 90, H - 738), relative=0)
-    p.text(M + 120, 751, "GitHub repository", 10, True, BLUE)
-    p.c.linkURL(REPO, (M + 120, H - 755, M + 215, H - 738), relative=0)
+    draw_memo(p, matrix, lines, 1)
     p.save()
+
+
+def risks():
+    return [
+        "The matrix holds volume constant. An INR 25 fee may reduce frequency versus the Week 8 baseline.",
+        "Store exits may lag. Stranded overhead reduces the savings from pausing Hyderabad and Gurugram.",
+        "Halo groups reflect post-launch adoption. The DiD is non-causal.",
+        "Track on-time % and refund rate weekly after the change.",
+    ]
+
+
+def dashboard_description():
+    return ("Six tabs: Executive Summary, Filtered Explorer & Drill-Down (M5), Unit Economics (M2), "
+            "Experiment & Novelty (M4), Halo & 4-Week Forecast, and 12 Questions & Data Audit. "
+            "The explorer filters City, Hour Band, Week and Experiment Group; it recomputes Orders, GMV, AOV, "
+            "Margin/Order, exact deduplicated Repeat Rate %, On-Time % and Refund Rate %. "
+            "Drill down and export CSV. The What-If simulator defaults to INR 25 fee and INR 2,300 per store-night.")
+
+
+def draw_memo(p, matrix, lines, total):
+    p.header("Decision memo", "Night Owl | CFO decision", 1, total)
+    p.text(M, 125, "TO: CFO & Leadership, Zippto    |    FROM: Analytics (Himanshu Mishra)", 10, True)
+    p.text(M, 142, "DATE: December 24, 2026", 10)
+    p.paragraph(160, "SUBJECT: Night Owl Audit - Kill Free Delivery & Pause Hyderabad/Gurugram Night Ops", 10)
+    p.heading(193, "Decision")
+    p.paragraph(214, "Charge INR 25 on all night orders. Pause night operations in Hyderabad and Gurugram.", 11, color=NAVY)
+    p.text(M, 237, "8-week action impact | INR margin and change vs baseline", 9, True, TEAL)
+    matrix_table(p, 246, matrix)
+    p.heading(365, "Evidence")
+    top = 385
+    for line in lines:
+        top = p.paragraph(top, "- " + line, 9, leading=12) + 5
+    if top > 490:
+        raise ValueError("Memo evidence exceeds allocated space")
+    p.heading(498, "Risks & Limitations")
+    top = 519
+    for line in risks():
+        top = p.paragraph(top, "- " + line, 9, leading=12) + 4
+    if top > 621:
+        raise ValueError("Memo risks exceed allocated space")
+    p.heading(632, "30 / 60-day plan")
+    p.paragraph(652, "30 days: end the subsidy and pause Hyderabad/Gurugram nights. Track on-time delivery and refunds weekly.", 9)
+    p.paragraph(685, "60 days: review Bengaluru/Mumbai demand and margin. Test a minimum order value or a shorter 00:00-02:00 window.", 9)
+    p.text(M, 735, "6-tab dashboard", 10, True, BLUE)
+    p.c.linkURL(DASH, (M, H - 739, M + 90, H - 722), relative=0)
+    p.text(M + 120, 735, "GitHub repository", 10, True, BLUE)
+    p.c.linkURL(REPO, (M + 120, H - 739, M + 215, H - 722), relative=0)
+    p.paragraph(754, "Six tabs include the M5 Explorer: City, Hour Band, Week and Experiment Group filters; "
+                "Orders, GMV, AOV, Margin/Order, exact deduplicated Repeat Rate %, On-Time % and Refund Rate %. "
+                "Drill down and export CSV. What-If defaults: INR 25 fee, INR 2,300/store-night.", 8, leading=10)
 
 
 def report(d, matrix, city):
@@ -283,26 +372,7 @@ def report(d, matrix, city):
     h = d["bonus_halo_did"]
     fc = d["bonus_forecast_4w"]
     p = Page(REPORT / "zippto_night_owl_report.pdf", "Zippto Night Owl | Executive Report")
-    p.header("Executive report  /  December 22, 2026", "Night Owl | Decision brief", 1)
-    p.heading(138, "Decision")
-    p.paragraph(165, "End free night delivery and pause night operations in Hyderabad and Gurugram. "
-                "Retain Bengaluru and Mumbai for a narrower operating test.", 12)
-    p.heading(222, "Eight-week action matrix")
-    matrix_table(p, 240, matrix)
-    p.paragraph(365, "Scenario assumptions: INR 25 charged on every retained night order; unchanged volume and "
-                "variable costs; all paused-city store costs avoided. Values are static estimates.", 10)
-    p.heading(435, "Executive summary")
-    top = 463
-    for line in [
-        f"Night margin is {money(s.loc['Night','margin_per_order'])} per order versus "
-        f"{money(s.loc['Day','margin_per_order'])} for day orders.",
-        f"Overall night frequency lift was {e.loc['night_orders_per_user','lift_pct']:.2f}%. "
-        f"Week 8 lift was {w.iloc[-1].lift_pct:.2f}% (p={w.iloc[-1].p_value:.3f}).",
-        "The daytime halo estimates are inconclusive. The adoption-based comparison is subject to selection bias.",
-    ]:
-        top = p.paragraph(top, "- " + line, 11) + 15
-    p.text(M, 700, "Live dashboard", 10, True, BLUE)
-    p.c.linkURL(DASH, (M, H - 705, M + 95, H - 688), relative=0)
+    draw_memo(p, matrix, evidence(d, city), 10)
     p.next()
 
     p.header("M1  /  Data integrity", "Raw-to-clean reconciliation", 2)
@@ -316,10 +386,17 @@ def report(d, matrix, city):
     for op in ["timestamp_standardization", "city_standardization", "deduplicate_order_id",
                "remove_test_orders", "separate_refunds", "filter_delivered"]:
         r = details.loc[op]
-        top = p.paragraph(top, f"{op.replace('_', ' ').title()}: {r.details}.", 10) + 13
+        formatted = re.sub(r"\b\d{4,}\b", lambda m: f"{int(m.group()):,}", r.details)
+        top = p.paragraph(top, f"{op.replace('_', ' ').title()}: {formatted}.", 10) + 13
     p.paragraph(top + 8, "Refunds are saved separately and linked to delivered orders. "
                 "Deduplication counts repeated IDs, including cross-source copies. "
                 "Test removal follows deduplication.", 10)
+    p.heading(680, "Live dashboard | six tabs")
+    p.paragraph(705, dashboard_description(), 9, leading=12)
+    p.text(M, 770, "Live dashboard", 9, True, BLUE)
+    p.c.linkURL(DASH, (M, H - 774, M + 90, H - 758), relative=0)
+    p.text(M + 100, 770, "GitHub repository", 9, True, BLUE)
+    p.c.linkURL(REPO, (M + 100, H - 774, M + 195, H - 758), relative=0)
     p.next()
 
     p.header("M2  /  Unit economics", "Night margin by city", 3)
@@ -327,7 +404,7 @@ def report(d, matrix, city):
     p.image(163, "fig1_city_night_margin.png", 285)
     p.heading(466, "City economics")
     p.table(485, ["City", "Night orders", "Total margin", "Margin / order"],
-            [(name, f"{r.orders:,}", money(r.contribution_margin, 0),
+            [(name, f"{r.orders:,.0f}", money(r.contribution_margin, 0),
               money(r.contribution_margin / r.orders)) for name, r in city.iterrows()],
             [110, 100, 150, 150], row_height=25)
     p.paragraph(650, "Orange identifies the two cities proposed for a pause. The action matrix assumes "
@@ -351,11 +428,34 @@ def report(d, matrix, city):
                 "discounts plus delivery fees. Refund-adjusted sensitivity appears on page 8.", 10)
     p.next()
 
-    p.header("M3  /  Business questions", "Answers from the SQL pipeline", 5)
-    a = d["answers_12"].sort_values(["question", "segment", "metric"])
-    rows = [(r.query_ref, r.segment, r.metric, f"{r.value:,.4f}") for r in a.itertuples()]
-    p.table(125, ["Query", "Segment", "Metric", "Value"], rows, [52, 135, 210, 113],
-            size=8, row_height=19)
+    p.header("M3  /  Business questions", "Answers and SQL references", 5)
+    p.paragraph(125, "Source: sql/03_12_questions.sql; Q6-Q7 use sql/02_unit_economics.sql. "
+                "Verbatim SQL appears in the appendix. Display rounded; full precision in data/processed/answers_12.csv.", 9)
+    questions = [
+        "Delivered orders, all weeks", "Net GMV by city since launch, ranked",
+        "Night share since launch", "Average GMV, night and day", "On-time %, night and day",
+        "Contribution per order, night and day", "Lowest night margin city",
+        "Night repeat rate", "Refund rate, night and day", "Duplicate rows removed",
+        "Raw UTC rows", "Night orders per assigned user and lift",
+    ]
+    logic = [
+        "count(*) / orders", "sum(net_gmv), rank / launched",
+        "count FILTER(is_night) / launched", "avg(gmv) / launched",
+        "avg(is_on_time) / launched", "economics_summary (SQL 02)",
+        "min margin / economics_city_period (SQL 02)", "customer counts / launched",
+        "sum(refund_gmv) / sum(gmv) / launched", "audit removed_rows",
+        "legacy_pos count / raw orders", "experiment_rates / assignment LEFT JOIN",
+    ]
+    rows = []
+    for q, (question, core) in enumerate(zip(questions, logic), 1):
+        group = d["answer_text"].loc[d["answer_text"].question == q]
+        values = []
+        for r in group.itertuples():
+            value = display_answer(r.metric, Decimal(r.value))
+            values.append(f"{r.segment} {r.metric}: {value}")
+        rows.append([f"Q{q}", question, "; ".join(values), f"Q{q} | {core}"])
+    p.wrapped_table(150, ["#", "Business question", "Answer", "Query / core logic"],
+                    rows, [30, 116, 212, 152], size=7.5)
     p.next()
 
     p.header("M4  /  Experiment", "Lift faded by Week 8", 6)
@@ -364,14 +464,34 @@ def report(d, matrix, city):
     keys = ["sample_ratio", "pre_launch_orders_per_user", "pre_launch_aov", "night_conversion",
             "night_orders_per_user", "night_aov", "night_variable_margin_per_order",
             "night_variable_margin_per_user", "day_orders_per_user"]
-    labels = ["SRM", "Pre orders/user", "Pre AOV", "Night conversion", "Night orders/user",
-              "Night AOV", "Night margin/order", "Night margin/user", "Day orders/user"]
-    rows = [(label, f"{e.loc[k,'treatment']:,.3f}", f"{e.loc[k,'control']:,.3f}",
-             f"{e.loc[k,'p_value']:.3g}") for k, label in zip(keys, labels)]
-    p.table(158, ["Metric", "Treatment", "Control", "p-value"], rows, [185, 110, 110, 105],
-            size=9, row_height=21)
-    p.image(390, "fig3_novelty_decay.png", 285)
-    p.paragraph(700, "The shaded interval scales the difference CI by the observed control mean. "
+    labels = ["SRM users", "Pre orders/user", "Pre AOV (INR)", "Night conversion", "Night orders/user",
+              "Night AOV (INR)", "Night variable margin/order (INR)",
+              "Night variable margin/user (INR)", "Day orders/user"]
+    def pvalue(v):
+        if pd.isna(v):
+            return "n/a"
+        if v == 0:
+            return "<1e-300"
+        return f"{v:.2e}" if v < 0.001 else f"{v:.3f}"
+    def estimate(k, col):
+        v = e.loc[k, col]
+        return f"{v:,.0f}" if k == "sample_ratio" else f"{v:.2f}%" if k == "night_conversion" else f"{v:,.3f}"
+    rows = []
+    for k, label in zip(keys, labels):
+        r = e.loc[k]
+        if pd.isna(r.ci_low):
+            ci = "n/a (GOF)"
+        elif k == "night_conversion":
+            ci = f"{r.difference:.2f} pp [{r.ci_low:.2f}, {r.ci_high:.2f}]"
+        else:
+            ci = f"{r.difference:,.3f} [{r.ci_low:,.3f}, {r.ci_high:,.3f}]"
+        rows.append([label, estimate(k, "treatment"), estimate(k, "control"), ci, pvalue(r.p_value)])
+    bottom = p.wrapped_table(155, ["Metric", "Treatment", "Control", "Diff (95% CI)", "p-value"],
+                             rows, [130, 65, 68, 135, 112], size=7.5)
+    p.paragraph(bottom + 13, "Variable margin excludes INR 2,300/store-night fixed cost. "
+                "SRM uses a chi-square goodness-of-fit test; a difference CI does not apply.", 8)
+    p.image(475, "fig3_novelty_decay.png", 220)
+    p.paragraph(715, "The shaded interval scales the difference CI by the observed control mean. "
                 "Weekly tests have no multiple-comparison adjustment.", 9)
     p.next()
 
@@ -384,7 +504,7 @@ def report(d, matrix, city):
                 "confound the DiD estimate.", 9)
     p.image(245, "fig4_forecast_scenarios.png", 250)
     p.heading(525, "Forecast assumptions")
-    p.paragraph(551, "Holt linear trend uses eight weekly observations. Both scenarios assume zero "
+    p.paragraph(551, "The forecast retains all four cities. Holt linear trend uses eight weekly observations. Both scenarios assume zero "
                 "incremental demand lift and Week 16 unit economics. Removing free delivery charges "
                 "INR 25 on every order. Fixed cost remains INR 257,600 per week.", 10)
     p.table(620, ["Week", "Orders", "Status quo", "Remove free"],
@@ -423,7 +543,78 @@ def report(d, matrix, city):
     p.text(M, 735, "Live dashboard  |  GitHub repository", 10, True, BLUE)
     p.c.linkURL(DASH, (M, H - 740, M + 90, H - 723), relative=0)
     p.c.linkURL(REPO, (M + 95, H - 740, M + 210, H - 723), relative=0)
+    p.next()
+    # Preserve the complete query file, including setup and intermediate tables.
+    source = (ROOT / "sql" / "03_12_questions.sql").read_text(encoding="utf-8-sig")
+    # Break before INSERT INTO answers so the Q7 DELETE stays intact on page 9.
+    first, second = source.split("INSERT INTO answers", 1)
+    sections = [first, "INSERT INTO answers" + second]
+    code_style = ParagraphStyle("sql", fontName="Courier", fontSize=7.8, leading=10,
+                                textColor=colors.HexColor(NAVY))
+    for index, section in enumerate(sections):
+        code_lines = []
+        for line in section.splitlines():
+            code_lines.extend(textwrap.wrap(line, width=104, replace_whitespace=False,
+                                            drop_whitespace=False) or [""])
+        if len(code_lines) > 42:
+            raise ValueError("SQL appendix section exceeds one page")
+        p.header("Appendix  /  sql/03_12_questions.sql",
+                 "SQL appendix" if index == 0 else "SQL appendix | continued", 9 + index)
+        p.paragraph(124, "Verbatim source, including setup and intermediate tables. Long lines wrap visually.", 9)
+        for j, line in enumerate(code_lines):
+            if line:
+                # Escape SQL before ReportLab parses its XML markup.
+                literal = XPreformatted(html.escape(line, quote=False), code_style)
+                _, height = literal.wrap(W - 2 * M, H)
+                literal.drawOn(p.c, M, H - (151 + j * 13.5) - height)
+        if index == 0:
+            p.paragraph(740, "Q6-Q7 use economics_summary and economics_city_period from "
+                        "sql/02_unit_economics.sql.", 9)
+        if index == 0:
+            p.next()
     p.save()
+
+
+def reconcile(d, matrix):
+    cube = d["dashboard_cube"]
+    launched = cube.loc[cube.period_scope == "Since Launch (W9-W16)"]
+    day = launched.loc[launched.period == "Day"]
+    night = launched.loc[launched.period == "Night"]
+    answers = d["answers_12"].set_index(["question", "segment", "metric"]).value
+
+    def cm(frame):
+        return (frame.net_revenue.sum() - frame.rider_cost.sum() - frame.packaging_cost.sum()
+                - frame.night_store_cost.sum())
+
+    base = matrix.set_index("action")
+    rollup = pd.read_csv(DATA / "dashboard_customer_rollup.csv.gz",
+                         usecols=["customer_id", "period_scope", "period", "orders"])
+    repeat = rollup.loc[(rollup.period_scope == "Since Launch (W9-W16)") & (rollup.period == "Night")]
+    repeat = repeat.groupby("customer_id").orders.sum()
+    checks = [
+        ("Clean orders", cube.orders.sum(), answers.loc[(1, "All", "delivered_orders")], 0),
+        ("Night share %", 100 * night.orders.sum() / launched.orders.sum(),
+         answers.loc[(3, "All", "night_share_pct")], 1e-8),
+        ("Day CM/order", cm(day) / day.orders.sum(), answers.loc[(6, "Day", "margin_per_order")], 1e-8),
+        ("Night CM/order", cm(night) / night.orders.sum(), answers.loc[(6, "Night", "margin_per_order")], 1e-8),
+        ("Night on-time %", 100 * night.on_time_orders.sum() / night.orders.sum(),
+         answers.loc[(5, "Night", "on_time_pct")], 1e-8),
+        ("Night repeat %", answers.loc[(8, "All", "night_repeat_pct")], 85.7159, .0001),
+        ("Rollup repeat % vs Q8", 100 * (repeat >= 2).mean(),
+         answers.loc[(8, "All", "night_repeat_pct")], 1e-8),
+        ("Baseline INR", base.loc["Baseline", "margin"], cm(night), .0001),
+        ("Baseline reference INR", base.loc["Baseline", "margin"], -631513.43, .005),
+        ("Both actions INR", base.loc["Both actions", "margin"], 153887.70, .005),
+        ("Combined swing INR", base.loc["Both actions", "change"], 785401.13, .005),
+    ]
+    failures = []
+    for label, actual, expected, tolerance in checks:
+        passed = bool(np.isfinite(actual) and abs(actual - expected) <= tolerance)
+        print(f"{'PASS' if passed else 'FAIL'} {label}: {actual:,.6f} (expected {expected:,.6f})")
+        if not passed:
+            failures.append(label)
+    if failures:
+        raise ValueError(f"Reconciliation failed: {failures}")
 
 
 def main():
@@ -431,6 +622,7 @@ def main():
     FIG.mkdir(parents=True, exist_ok=True)
     d = load()
     matrix, city = action_matrix(d["unit_economics_city_hour"])
+    reconcile(d, matrix)
     summary = d["unit_economics_summary"].set_index("period")
     if not np.isclose(city.contribution_margin.sum(), summary.loc["Night", "contribution_margin"]):
         raise ValueError("City and summary night margins do not reconcile")
@@ -447,8 +639,8 @@ def main():
         print(f"{name}: {pages} pages")
         if name == "cfo_memo.pdf" and pages != 1:
             raise ValueError("Memo must be one page")
-        if name != "cfo_memo.pdf" and not 6 <= pages <= 8:
-            raise ValueError("Report must be 6-8 pages")
+        if name != "cfo_memo.pdf" and pages != 10:
+            raise ValueError("Report must be 10 pages including the SQL appendix")
 
 
 if __name__ == "__main__":
